@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import math
@@ -583,6 +584,7 @@ CREATE TABLE IF NOT EXISTS payment_sessions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     fulfilled_at TEXT,
+    payment_intent_id TEXT,
     FOREIGN KEY (user_id) REFERENCES users(telegram_id) ON DELETE CASCADE
 );
 
@@ -714,6 +716,15 @@ class Database:
                         "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)",
                         (now,),
                     )
+            # Migration v4: persist Stripe PaymentIntent IDs for failure webhooks.
+            async with self.conn.execute("SELECT version FROM schema_migrations WHERE version = 4") as cur:
+                if await cur.fetchone() is None:
+                    async with self.conn.execute("PRAGMA table_info(payment_sessions)") as pcur:
+                        payment_cols = {row["name"] for row in await pcur.fetchall()}
+                    if "payment_intent_id" not in payment_cols:
+                        await self.conn.execute("ALTER TABLE payment_sessions ADD COLUMN payment_intent_id TEXT")
+                    await self.conn.execute("CREATE INDEX IF NOT EXISTS idx_payment_sessions_intent ON payment_sessions(payment_intent_id)")
+                    await self.conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)", (now,))
             # Seed default bot settings without overwriting existing values
             for key, value in DEFAULT_SETTINGS.items():
                 await self.conn.execute(
@@ -1553,6 +1564,14 @@ class RedeemService:
 SYNTHETIC_PATTERN = re.compile(r"^(TEST|SIM|MOCK)-[A-Z0-9-]{3,32}$")
 
 
+def is_safe_synthetic_record(value: object) -> bool:
+    """Accept only short, explicitly synthetic identifiers, never card-like numbers."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip().upper()
+    return bool(SYNTHETIC_PATTERN.fullmatch(cleaned)) and len(re.sub(r"\\D", "", cleaned)) < 13
+
+
 @dataclass
 class SandboxItemResult:
     label: str
@@ -1963,10 +1982,26 @@ class GenApiService:
 
     @staticmethod
     def validate_url(url: str) -> bool:
-        if not url:
+        """Reject malformed, credential-bearing, local and literal private-network URLs."""
+        if not url or len(url) > 2048:
             return False
-        parsed = urlparse(url)
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+        try:
+            parsed = urlparse(url.strip())
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                return False
+            host = parsed.hostname.rstrip(".").lower()
+            if host in {"localhost", "localhost.localdomain"} or host.endswith((".localhost", ".local", ".internal")):
+                return False
+            try:
+                ip = ipaddress.ip_address(host)
+                if not ip.is_global:
+                    return False
+            except ValueError:
+                if not re.fullmatch(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", host):
+                    return False
+            return parsed.port in (None, 443)
+        except ValueError:
+            return False
 
     @staticmethod
     def generate_local_synthetic_records(network: str, quantity: int) -> list[str]:
@@ -1978,7 +2013,7 @@ class GenApiService:
             rand_code = f"{random.randint(1000, 9999)}"
             exp_m = f"{random.randint(1, 12):02d}"
             exp_y = f"{now_year + random.randint(2, 6):02d}"
-            records.append(f"SANDBOX-{net_tag}-TEST-{rand_code}-{exp_m}/{exp_y}")
+            records.append(f"SIM-{net_tag}-{rand_code}")
         return records
 
     async def fetch_test_records(
@@ -2019,7 +2054,7 @@ class GenApiService:
         try:
             timeout = aiohttp.ClientTimeout(total=timeout_sec)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(api_url, json=payload, headers=headers) as resp:
+                async with session.post(api_url, json=payload, headers=headers, allow_redirects=False) as resp:
                     elapsed_ms = (time.monotonic() - start_time) * 1000
                     if resp.status != 200:
                         err_msg = f"HTTP {resp.status}"
@@ -2032,12 +2067,19 @@ class GenApiService:
                         await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Invalid JSON")
                         return False, "Sandbox API returned invalid JSON", []
 
-                    # Expected payload: {"status": "success", "records": [...]}
+                    # Require an explicit success response and validated synthetic IDs.
+                    if not isinstance(data, dict) or str(data.get("status", "")).lower() not in {"success", "ok"}:
+                        await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Unexpected response status")
+                        return False, "Sandbox API returned an unexpected response status", []
                     raw_records = data.get("records")
-                    if isinstance(raw_records, list) and raw_records:
-                        records = [str(r).strip() for r in raw_records if str(r).strip()]
+                    if isinstance(raw_records, list) and len(raw_records) >= quantity:
+                        records = [item.strip().upper() for item in raw_records if isinstance(item, str)]
+                        if len(records) < quantity or any(not is_safe_synthetic_record(item) for item in records):
+                            await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Invalid synthetic record data")
+                            return False, "Sandbox API returned invalid synthetic records", []
+                        records = records[:quantity]
                         await self._log_api_call(api_url, resp.status, elapsed_ms, True, None)
-                        return True, "Success", records[:quantity]
+                        return True, "Success", records
                     else:
                         await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Empty or unexpected records format")
                         return False, "Sandbox API returned empty or unrecognized format", []
@@ -2068,7 +2110,7 @@ class GenApiService:
         try:
             timeout = aiohttp.ClientTimeout(total=timeout_sec)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers=headers) as resp:
+                async with session.get(url, headers=headers, allow_redirects=False) as resp:
                     elapsed_ms = (time.monotonic() - start_time) * 1000
                     await self._log_api_call(url, resp.status, elapsed_ms, resp.status < 500, None)
                     return True, f"Connected successfully (HTTP {resp.status})", round(elapsed_ms, 2)
@@ -2739,7 +2781,7 @@ class PaymentService:
         return "pending"
 
     async def _fulfill_session_if_paid(
-        self, session_id: str, new_status: str
+        self, session_id: str, new_status: str, payment_intent_id: str | None = None
     ) -> tuple[bool, int]:
         """Atomically update session status and award credits once if paid."""
         if new_status not in VALID_STATUSES:
@@ -2763,35 +2805,34 @@ class PaymentService:
 
             if new_status == "paid" and not already_fulfilled:
                 credits_amt = int(row_dict["credits_amount"])
+                # Session state, balance and ledger commit or roll back together.
+                async with conn.execute("SELECT balance FROM users WHERE telegram_id = ?", (user_id,)) as cur:
+                    user_row = await cur.fetchone()
+                if user_row is None:
+                    return False, 0
+                new_balance = int(user_row["balance"]) + credits_amt
+                await conn.execute("UPDATE users SET balance = ?, updated_at = ? WHERE telegram_id = ?", (new_balance, now, user_id))
                 await conn.execute(
-                    """
-                    UPDATE payment_sessions
-                    SET status = 'paid', updated_at = ?, fulfilled_at = ?
-                    WHERE session_id = ? AND fulfilled_at IS NULL
-                    """,
-                    (now, now, session_id),
+                    """INSERT INTO transactions
+                    (user_id, amount, balance_after, tx_type, description, ref_key, created_at)
+                    VALUES (?, ?, ?, 'payment_sandbox', ?, ?, ?)""",
+                    (user_id, credits_amt, new_balance, f"Sandbox top-up ({session_id[:16]})", f"payment:{session_id}", now),
+                )
+                await conn.execute(
+                    """UPDATE payment_sessions SET status = 'paid', updated_at = ?, fulfilled_at = ?,
+                    payment_intent_id = COALESCE(?, payment_intent_id)
+                    WHERE session_id = ? AND fulfilled_at IS NULL""",
+                    (now, now, payment_intent_id, session_id),
                 )
                 awarded = credits_amt
             elif row_dict["status"] != "paid":
                 await conn.execute(
-                    "UPDATE payment_sessions SET status = ?, updated_at = ? WHERE session_id = ?",
-                    (new_status, now, session_id),
+                    """UPDATE payment_sessions SET status = ?, updated_at = ?,
+                    payment_intent_id = COALESCE(?, payment_intent_id) WHERE session_id = ?""",
+                    (new_status, now, payment_intent_id, session_id),
                 )
-
-        if awarded > 0 and user_id is not None:
-            ref_key = f"payment:{session_id}"
-            ok, _ = await self.credit_service.add_credits(
-                user_id,
-                awarded,
-                "payment_sandbox",
-                f"Sandbox top-up ({session_id[:16]})",
-                ref_key=ref_key,
-            )
-            if ok:
-                logger.info("Fulfilled %d credits for session %s (user %s)", awarded, session_id, user_id)
-            else:
-                logger.warning("Credit add skipped/failed for session %s (ref_key=%s)", session_id, ref_key)
-                awarded = 0
+        if awarded > 0:
+            logger.info("Fulfilled %d credits for session %s (user %s)", awarded, session_id, user_id)
 
         return True, awarded
 
@@ -2903,11 +2944,22 @@ class PaymentService:
         if event_type == "checkout.session.completed":
             payment_status = str(data_obj.get("payment_status", "paid")).lower()
             target_status = "paid" if payment_status == "paid" else "pending"
-            found, _ = await self._fulfill_session_if_paid(session_id, target_status)
+            pi_id = str(data_obj.get("payment_intent") or "").strip() or None
+            found, _ = await self._fulfill_session_if_paid(session_id, target_status, pi_id)
             return (True, "Processed completed session.") if found else (False, "Unknown session.")
 
-        if event_type in ("checkout.session.async_payment_failed", "payment_intent.payment_failed"):
+        if event_type == "checkout.session.async_payment_failed":
             found, _ = await self._fulfill_session_if_paid(session_id, "failed")
+            return (True, "Processed failed payment.") if found else (False, "Unknown session.")
+
+        if event_type == "payment_intent.payment_failed":
+            async with self.db.conn.execute(
+                "SELECT session_id FROM payment_sessions WHERE payment_intent_id = ?", (session_id,)
+            ) as cur:
+                linked = await cur.fetchone()
+            if linked is None:
+                return False, "PaymentIntent is not linked to a checkout session."
+            found, _ = await self._fulfill_session_if_paid(str(linked["session_id"]), "failed")
             return (True, "Processed failed payment.") if found else (False, "Unknown session.")
 
         if event_type == "checkout.session.expired":
