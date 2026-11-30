@@ -2722,6 +2722,7 @@ class PaymentService:
             "metadata[user_id]": str(user_id),
             "metadata[credits_amount]": str(credits_amount),
             "metadata[environment]": "sandbox",
+            "metadata[local_idempotency_key]": idem_key,
         }
 
         ok, _, body, msg = await self._request_with_retry(
@@ -2960,8 +2961,13 @@ class PaymentService:
             return (True, "Processed failed payment.") if found else (False, "Unknown session.")
 
         if event_type == "payment_intent.payment_failed":
+            metadata = data_obj.get("metadata") or {}
+            local_key = str(metadata.get("local_idempotency_key") or "").strip() if isinstance(metadata, dict) else ""
             async with self.db.conn.execute(
-                "SELECT session_id FROM payment_sessions WHERE payment_intent_id = ?", (session_id,)
+                """SELECT session_id FROM payment_sessions
+                WHERE payment_intent_id = ? OR (? != '' AND idempotency_key = ?)
+                LIMIT 1""",
+                (session_id, local_key, local_key),
             ) as cur:
                 linked = await cur.fetchone()
             if linked is None:
