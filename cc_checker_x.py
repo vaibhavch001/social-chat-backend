@@ -1997,7 +1997,7 @@ class GenApiService:
                 if not ip.is_global:
                     return False
             except ValueError:
-                if not re.fullmatch(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", host):
+                if not re.fullmatch(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", host):
                     return False
             return parsed.port in (None, 443)
         except ValueError:
@@ -5965,7 +5965,7 @@ async def msg_gen_api_url(
         return
     if raw and not gen_api_service.validate_url(raw):
         await message.answer(
-            "❌ Invalid URL. Must start with https:// or http://\nSend again or /cancel:",
+            "❌ Invalid URL. Must be a valid public HTTPS URL\nSend again or /cancel:",
             reply_markup=cancel_kb("admin:gen_home"),
         )
         return
