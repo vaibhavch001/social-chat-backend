@@ -27,6 +27,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import urlparse
 
 import aiohttp
+from aiohttp import web
 import aiosqlite
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -6160,8 +6161,32 @@ async def main() -> None:
     vip_task = asyncio.create_task(_vip_expiration_loop(services["vip_service"], stop_event))
     backup_task = asyncio.create_task(services["backup_service"].run_periodic_loop(stop_event))
 
-    logger.info("Starting CC Checker X via Telegram polling...")
+    # Render Web Services require an HTTP listener on 0.0.0.0:$PORT.
+    # This lightweight endpoint runs alongside Telegram long polling.
+    async def health_check(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "service": "cc-checker-x"})
+
+    http_app = web.Application()
+    http_app.router.add_get("/", health_check)
+    http_app.router.add_get("/health", health_check)
+    http_runner = web.AppRunner(http_app)
+    port_raw = os.getenv("PORT", "10000").strip()
     try:
+        port = int(port_raw)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        logger.error("Invalid PORT value: %r", port_raw)
+        await bot.session.close()
+        await db.close()
+        raise SystemExit(1)
+
+    logger.info("Starting CC Checker X HTTP health server on 0.0.0.0:%s", port)
+    try:
+        await http_runner.setup()
+        site = web.TCPSite(http_runner, host="0.0.0.0", port=port)
+        await site.start()
+        logger.info("Starting CC Checker X via Telegram polling...")
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
@@ -6169,6 +6194,7 @@ async def main() -> None:
         vip_task.cancel()
         backup_task.cancel()
         await asyncio.gather(vip_task, backup_task, return_exceptions=True)
+        await http_runner.cleanup()
         await bot.session.close()
         await db.close()
         logger.info("CC Checker X stopped cleanly.")
