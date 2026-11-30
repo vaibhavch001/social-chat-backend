@@ -1569,7 +1569,7 @@ def is_safe_synthetic_record(value: object) -> bool:
     if not isinstance(value, str):
         return False
     cleaned = value.strip().upper()
-    return bool(SYNTHETIC_PATTERN.fullmatch(cleaned)) and len(re.sub(r"\\D", "", cleaned)) < 13
+    return bool(SYNTHETIC_PATTERN.fullmatch(cleaned)) and len(re.sub(r"\D", "", cleaned)) < 13
 
 
 @dataclass
@@ -2062,7 +2062,14 @@ class GenApiService:
                         return False, f"Sandbox API returned {err_msg}", []
 
                     try:
-                        data = await resp.json()
+                        if resp.content_length is not None and resp.content_length > 1_000_000:
+                            await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Response too large")
+                            return False, "Sandbox API response is too large", []
+                        raw_body = await resp.content.read(1_000_001)
+                        if len(raw_body) > 1_000_000:
+                            await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Response too large")
+                            return False, "Sandbox API response is too large", []
+                        data = json.loads(raw_body.decode("utf-8"))
                     except Exception:
                         await self._log_api_call(api_url, resp.status, elapsed_ms, False, "Invalid JSON")
                         return False, "Sandbox API returned invalid JSON", []
