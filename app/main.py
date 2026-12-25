@@ -1,5 +1,4 @@
 """A small, secure REST API for a social chat application."""
-from __future__ import annotations
 import base64, hashlib, hmac, json, os, secrets, sqlite3, time
 from contextlib import closing
 from pathlib import Path
